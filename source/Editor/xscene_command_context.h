@@ -194,6 +194,24 @@ namespace xscene::commands
             const auto& S = Data.get<std::string>();
             if (S.size() >= Buffer.size()) return sprintf_s(Buffer.data(), Buffer.size(), "%.*s...", int(Buffer.size() - 4), S.c_str());
         }
+        // The same for a wide string (a Text's words: a paragraph of a lesson's label killed the editor the same way). A character may take
+        // up to 3 bytes once printed, so a string that might not fit is cut here, plain ASCII kept and anything else printed as '?'.
+        if (Data.getTypeGuid() == xproperty::settings::var_type<std::wstring>::guid_v && Buffer.size() > 4)
+        {
+            const auto& W = Data.get<std::wstring>();
+            if (W.size() * 3 >= Buffer.size())
+            {
+                std::size_t n = 0;
+                for (const wchar_t C : W)
+                {
+                    if (n + 4 >= Buffer.size()) break;
+                    Buffer[n++] = (C >= 0x20 && C < 0x7F) ? static_cast<char>(C) : (C == L'\n' ? ' ' : '?');
+                }
+                if (n < W.size()) { Buffer[n++] = '.'; Buffer[n++] = '.'; Buffer[n++] = '.'; }
+                Buffer[n] = 0;
+                return static_cast<int>(n);
+            }
+        }
         return xproperty::settings::AnyToString(Buffer, Data);
     }
 
