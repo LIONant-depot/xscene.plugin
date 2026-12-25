@@ -589,6 +589,8 @@ namespace xscene::commands
                     if (!Guid) return std::format("CreateEntity: unknown component '{}'", Item);
                     if (std::find_if(StartWith.begin(), StartWith.end(), [&](auto G) { return G.m_Value == Guid; }) == StartWith.end()) StartWith.push_back(xecs::component::type::guid{ Guid });
                 }
+                for (std::size_t i = 0; i < StartWith.size(); ++i)
+                    if (const auto With = ComesWith(StartWith[i]); With.m_Value && std::find_if(StartWith.begin(), StartWith.end(), [&](auto G) { return G.m_Value == With.m_Value; }) == StartWith.end()) StartWith.push_back(With);
             }
 
             auto* pScene = World().m_SceneMgr.Find(SceneGuid);

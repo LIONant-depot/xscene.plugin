@@ -279,7 +279,7 @@ namespace xscene::commands
         add_component_cmd(xundo::system& System, void* pDataBase) noexcept : scene_command(System, "AddComponent", pDataBase) { RegisterArguments(); }
         const char* getCommandHelp() const noexcept override
         {
-            return "Adds a component to an entity (undoable - removes it again on Undo). Usage: AddComponent -Scene hexguid -Id hexid -Component hex64";
+            return "Adds a component to an entity (undoable - removes it again on Undo). A CharacterController brings a RenderTransform along, so it is drawn smoothly. Usage: AddComponent -Scene hexguid -Id hexid -Component hex64";
         }
         void RegisterArguments() noexcept override
         {
@@ -304,7 +304,8 @@ namespace xscene::commands
             if (!pInfo) return "AddComponent: unknown component";
             if (xecs::component::type::IsComponentType<xecs::editor::prefab_instance>(pInfo)) return "AddComponent: the prefab instance is the editor's own bookkeeping (made by InstantiatePrefab / MakePrefab), not a component to add";
 
-            std::array<const xecs::component::type::info*, 1> Add{ pInfo };
+            std::vector<const xecs::component::type::info*> Add{ pInfo };
+            if (const auto* pWith = MissingWith(SceneGuid, Id, pInfo->m_Guid)) Add.push_back(pWith);
             if (World().areBuildersEnabled() && pInfo->m_bBuilder) return std::string("AddComponent: '") + pInfo->m_pName + "' cannot be added while the game runs (it is built only when an entity is created: no physics body would exist) - add it in edit mode";
             if (!MigrateEntityComponents(SceneContext(), SceneGuid, Id, Add, {}).isValid()) return "AddComponent: target not found";
             return {};
@@ -323,6 +324,7 @@ namespace xscene::commands
             File.Write(Scene);
             File.Write(Id);
             File.Write(Component);
+            const auto* pWith = MissingWith(xecs::scene::guid{ .m_Instance = { Scene } }, Id, xecs::component::type::guid{ Component }); File.Write(pWith ? pWith->m_Guid.m_Value : std::uint64_t{ 0 });
         }
 
         void Undo(xundo::undo_file& File) noexcept override
@@ -330,13 +332,22 @@ namespace xscene::commands
             std::uint64_t Scene = 0;     File.Read(Scene);
             xecs::scene::permanent_id Id = 0;        File.Read(Id);
             std::uint64_t Component = 0; File.Read(Component);
+            std::uint64_t With = 0;      File.Read(With);
 
             auto* pInfo = xlioncore::Ecs(World()).FindComponentType(xecs::component::type::guid{ Component });
             if (!pInfo) return;
 
             const auto SceneGuid = xecs::scene::guid{ .m_Instance = { Scene } };
-            std::array<const xecs::component::type::info*, 1> Sub{ pInfo };
+            std::vector<const xecs::component::type::info*> Sub{ pInfo };
+            if (With) if (auto* pWith = xlioncore::Ecs(World()).FindComponentType(xecs::component::type::guid{ With })) Sub.push_back(pWith);
             MigrateEntityComponents(SceneContext(), SceneGuid, static_cast<xecs::scene::permanent_id>(Id), {}, Sub);
+        }
+
+        // What comes along with Component (ComesWith) and the entity does not have yet
+        const xecs::component::type::info* MissingWith(xecs::scene::guid SceneGuid, xecs::scene::permanent_id Id, xecs::component::type::guid Component) noexcept
+        {
+            const auto With = ComesWith(Component); const auto Entity = With.m_Value ? ResolveEntityHandle(SceneContext(), SceneGuid, Id) : xecs::component::entity{}; if (!Entity.isValid()) return nullptr;
+            const xecs::component::type::info* pFound = nullptr; return xlioncore::Ecs(World()).ResolveComponent(Entity, With, pFound) ? nullptr : xlioncore::Ecs(World()).FindComponentType(With);
         }
 
         xcmdline::parser::handle m_hScene, m_hId, m_hComponent;
