@@ -279,7 +279,7 @@ namespace xscene::commands
         add_component_cmd(xundo::system& System, void* pDataBase) noexcept : scene_command(System, "AddComponent", pDataBase) { RegisterArguments(); }
         const char* getCommandHelp() const noexcept override
         {
-            return "Adds a component to an entity (undoable - removes it again on Undo). A CharacterController brings a RenderTransform along, so it is drawn smoothly. Usage: AddComponent -Scene hexguid -Id hexid -Component hex64";
+            return "Adds a component to an entity (undoable - removes it again on Undo). A CharacterController and a PhysicsJoint bring a RenderTransform along, so the body is drawn smoothly. Usage: AddComponent -Scene hexguid -Id hexid -Component hex64";
         }
         void RegisterArguments() noexcept override
         {

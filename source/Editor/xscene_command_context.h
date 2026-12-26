@@ -153,10 +153,11 @@ namespace xscene::commands
     }
 
     // What comes along with a component a person adds (0: nothing). A character's body moves in physics steps, 60 a second; drawn in steps too it jitters at any faster picture rate, and its feet with it.
-    // Nobody should have to know that a RenderTransform cures it: it is added with it, is seen in the Inspector like any other component, and can be removed
+    // Nobody should have to know that a RenderTransform cures it: it is added with it, is seen in the Inspector like any other component, and can be removed. The same for a body on a joint, a door or a drawer: a hand
+    // stays on it while it moves, and went 1 cm to and fro on the handle
     inline xecs::component::type::guid ComesWith(xecs::component::type::guid Component) noexcept
     {
-        if (Component.m_Value == xecs::component::type::guid{ "xlioncore::physics::character_controller" }.m_Value) return xecs::component::type::guid{ "xlioncore::render_transform" };
+        for (const auto G : { xecs::component::type::guid{ "xlioncore::physics::character_controller" }, xecs::component::type::guid{ "xlioncore::physics::physics_joint" } }) if (Component.m_Value == G.m_Value) return xecs::component::type::guid{ "xlioncore::render_transform" };
         return {};
     }
 
