@@ -10,6 +10,8 @@
 // Add/Remove Component commands (xscene_commands_component_edit.h, which pulls in
 // xscene_commands_property_edit.h/xscene_command_context.h/xundo_system.h itself) included directly here -
 // same self-sufficiency reasoning as the Level tree panel's own top comment for why.
+#include <chrono>
+#include <format>
 #include "plugins/xscene.plugin/source/Editor/xscene_commands_component_edit.h"
 #include "dependencies/xeditor/include/xeditor/hint.h"
 #include "plugins/xscene.plugin/source/Editor/xscene_commands_apply_overrides.h"
@@ -445,6 +447,39 @@ namespace xscene
 
                 // Popup selector (grouped + searchable) â€” replaces the flat BeginCombo list.
                 // OpenPopup/BeginPopup share this panel's ID stack (see Error popup comments in kit).
+                // A model made from a parts file: its lamps and its collision in this level are copies of what the file gave when the
+                // command last ran. When the file gives something else now, say so here with one button to take the file's again
+                // (never by itself: the copy may have been tuned by hand on purpose). Asked through the two commands' own -Check,
+                // so this panel knows nothing about parts files; where the commands are not there, nothing is shown.
+                {
+                    struct stale_parts { std::uint64_t m_Entity = 0; double m_Next = 0; std::string m_Lamps, m_Collision; bool m_bSlow = false; };
+                    static stale_parts s_Stale;
+                    const double Now = ImGui::GetTime();
+                    const bool   bOther = s_Stale.m_Entity != State.m_SelectedEntity.m_Value;
+                    if (bOther || (!s_Stale.m_bSlow && Now >= s_Stale.m_Next))
+                    {
+                        const double T0 = ImGui::GetTime(); const auto C0 = std::chrono::steady_clock::now();
+                        s_Stale.m_Entity    = State.m_SelectedEntity.m_Value;
+                        s_Stale.m_Lamps     = Ed.m_Undo.Query("LightsFromParts -Check 1");
+                        s_Stale.m_Collision = Ed.m_Undo.Query("CollisionFromParts -Check 1");
+                        s_Stale.m_bSlow     = std::chrono::steady_clock::now() - C0 > std::chrono::milliseconds(20);      // a large model: asked once a selection, not every few seconds
+                        s_Stale.m_Next      = T0 + 5.0;
+                    }
+                    auto Mark = [&](const std::string& Answer, const char* pWhat, const char* pCmd, const char* pButton) noexcept
+                    {
+                        const bool bOld = Answer.starts_with("Nothing changed."), bNew = Answer.starts_with("Would put on");
+                        if (!bOld && !(bNew && pCmd[0] == 'L')) return;        // (a model without collision is common and meant; a model whose file names lamps should carry them)
+                        // The button first: the panel is narrow, and a button after the words was pushed out of sight
+                        if (ImGui::SmallButton(pButton)) { (void)Ed.m_Undo.Query(std::format("{} -Replace 1", pCmd)); s_Stale.m_Entity = 0; RefreshEntityView(); }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Takes what the model's parts file gives now. One undo step.\n%s", Answer.c_str());
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), bOld ? "%s: older than the model" : "%s: the model has some", pWhat);
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Answer.c_str());
+                    };
+                    Mark(s_Stale.m_Lamps,     "Lamps", "LightsFromParts",    "Update lamps##parts");
+                    Mark(s_Stale.m_Collision, "Collision", "CollisionFromParts", "Update collision##parts");
+                }
+
                 {
                     constexpr const char* kAddComponentPopupId = "AddComponentPopup";
                     if (ImGui::Button("Add Component"))
