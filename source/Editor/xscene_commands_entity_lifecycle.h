@@ -605,6 +605,11 @@ namespace xscene::commands
             pScene->m_LocalToRuntime[Id]              = Entity;
             pScene->m_RuntimeToLocal[Entity.m_Value]  = Id;
             World().m_SceneMgr.MarkEntityNew(SceneGuid, Id);
+            // Made again after an Undo: that Undo's own delete left a "deleted" mark (it is right while the entity is gone: a save then
+            // takes its file away). Now the entity is back, so the mark goes. Left in, a save read "new and deleted" as "made and deleted
+            // before any save", wrote no file, and still listed the entity: after the next open the scene refused to save
+            // (found 2026-12-31 with CreateEntity, Undo, Redo, Save).
+            if (auto& C = pScene->m_PendingChanges[Id]; C.m_Deleted > 0) C.m_Deleted -= 1;
 
             if (ParentId != xecs::scene::invalid_permanent_id_v)
             {
@@ -696,14 +701,8 @@ namespace xscene::commands
 
             // Exact inverse of this command's own Redo() MarkEntityNew call - see this file's own top
             // comment quoting m_PendingChanges' documented undo contract.
-            // The delete just above also marked the entity deleted. That mark goes too: left in, a Redo of this create gave "new and
-            // deleted", which a save reads as "made and deleted before any save", so the entity was listed in the scene without a file
-            // and the scene could not be saved after the next open (found 2026-12-31 with CreateEntity, Undo, Redo, Save).
                 if (auto* pScene = World().m_SceneMgr.Find(SceneGuid))
-                {
                     pScene->m_PendingChanges[PermId].m_New -= 1;
-                    if (pScene->m_PendingChanges[PermId].m_Deleted > 0) pScene->m_PendingChanges[PermId].m_Deleted -= 1;
-                }
 
             // Gap #2 fix (the command/undo known-gaps list): DeleteSubtreeByPermanentId above already
             // scrubbed this child out of the parent's children.m_List (DeleteEntitySubtree's own
@@ -890,6 +889,7 @@ namespace xscene::commands
                 pScene->m_LocalToRuntime[E.m_Fresh]         = NewEntity;
                 pScene->m_RuntimeToLocal[NewEntity.m_Value] = E.m_Fresh;
                 World().m_SceneMgr.MarkEntityNew(SceneGuid, E.m_Fresh);
+                if (auto& C = pScene->m_PendingChanges[E.m_Fresh]; C.m_Deleted > 0) C.m_Deleted -= 1;    // made again after an Undo: see CreateEntity's Redo
                 if (auto M = pScene->m_InstanceMembers.find(E.m_Real); M != pScene->m_InstanceMembers.end())
                 {
                     auto Member = M->second;
@@ -969,9 +969,7 @@ namespace xscene::commands
             };
             Walk(pScene->m_LocalToRuntime.at(NewId));
             DeleteSubtreeByPermanentId(SceneContext(), SceneGuid, NewId);
-            // The delete just above marked each member deleted; that mark and Redo's "new" mark both go, so a Redo starts from nothing
-            // (left in, a copy made again by Redo would count as "made and deleted before any save" and never reach the disk)
-            if (auto* p = World().m_SceneMgr.Find(SceneGuid)) for (auto M : Members) { auto& C = p->m_PendingChanges[M]; C.m_New -= 1; C.m_Deleted -= 1; }
+            if (auto* p = World().m_SceneMgr.Find(SceneGuid)) for (auto M : Members) p->m_PendingChanges[M].m_New -= 1;      // the delete's own mark stays while the copy is gone
         }
 
         xcmdline::parser::handle m_hScene, m_hId, m_hNewId;

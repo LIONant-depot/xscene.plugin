@@ -209,6 +209,11 @@ namespace xscene::commands
     {
         if (!Target.m_pInfo) return;
 
+        // The value was just put back, so the entity differs from its file whether or not it belongs to a prefab instance. Without this
+        // mark a plain entity's SetProperty, Save, Undo, Save wrote nothing: the file kept the value the person had undone, and it came
+        // back at the next open (found 2026-12-31 by test_a_value_changed_saved_and_undone_is_the_old_value_in_the_files).
+        Ed.World().m_SceneMgr.MarkEntityDirty(SceneGuid, Id);
+
         auto Ctx = xscene::FindContainingPrefabInstance(Ed.World(), Target.m_Entity);
         if (Ctx.m_pPI == nullptr) return;
 
