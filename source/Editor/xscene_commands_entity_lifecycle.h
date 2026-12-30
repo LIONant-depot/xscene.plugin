@@ -797,6 +797,185 @@ namespace xscene::commands
 
         xcmdline::parser::handle m_hScene, m_hId;
     };
+
+    //================================================================================================
+    // DuplicateEntity - a copy of Id and its whole child subtree, beside it: same parent, same folder
+    // (right after it), same components and values, new ids. Built from the machinery DeleteEntity's
+    // Undo trusts (see this file's top comment): every member is saved under a throwaway shadow id,
+    // loaded again as a new entity, and registered under a NEW id instead of the old one. A reference
+    // inside the subtree (a child to its parent, an entity_reference between two members) then points
+    // at the copy's member; a reference to something outside stays where it pointed.
+    // The copy's root gets -NewId; the other members get the next free ids above it, which is the same
+    // on a Redo after an Undo because the scene is then as it was. Undo deletes the copy.
+    // Not yet: a single member of a prefab instance by itself (refused in words); between scenes.
+    //================================================================================================
+    struct duplicate_entity_cmd : scene_command
+    {
+        duplicate_entity_cmd(xundo::system& System, void* pDataBase) noexcept : scene_command(System, "DuplicateEntity", pDataBase) { RegisterArguments(); }
+        const char* getCommandHelp() const noexcept override
+        {
+            return "Makes a copy of an entity and its whole child subtree beside it: same parent, folder, components and values, new ids (undoable - Undo deletes the copy). Usage: DuplicateEntity -Scene hexguid -Id hexid -NewId hexid";
+        }
+        void RegisterArguments() noexcept override
+        {
+            m_hScene = m_Parser.addOption("Scene", "Scene guid, 16 hex digits",                              true, 1);
+            m_hId    = m_Parser.addOption("Id",    "The entity to copy, permanent_id, 8 or 16 hex digits",   true, 1);
+            m_hNewId = m_Parser.addOption("NewId", "The copy's permanent_id: one that is not in use",        true, 1);
+        }
+
+        std::string Redo() noexcept override
+        {
+            auto SceneArg = m_Parser.getOptionArgAs<std::string>(m_hScene, 0);
+            auto IdArg    = m_Parser.getOptionArgAs<std::string>(m_hId, 0);
+            auto NewArg   = m_Parser.getOptionArgAs<std::string>(m_hNewId, 0);
+            if (std::holds_alternative<xerr>(SceneArg) || std::holds_alternative<xerr>(IdArg) || std::holds_alternative<xerr>(NewArg)) return "DuplicateEntity: bad arguments";
+            const auto SceneGuid = ParseSceneGuid(std::get<std::string>(SceneArg));
+            const auto Id        = ParseEntityId(std::get<std::string>(IdArg));
+            const auto NewId     = ParseEntityId(std::get<std::string>(NewArg));
+
+            auto* pScene = World().m_SceneMgr.Find(SceneGuid);
+            if (!pScene || !pScene->m_LocalToRuntime.contains(Id)) return "DuplicateEntity: the entity to copy was not found";
+            if (NewId == xecs::scene::invalid_permanent_id_v || pScene->m_LocalToRuntime.contains(NewId)) return "DuplicateEntity: -NewId is in use (or 0); give an id no entity of the scene has";
+            if (auto M = pScene->m_InstanceMembers.find(Id); M != pScene->m_InstanceMembers.end() && M->second.m_Root != Id)
+                return "DuplicateEntity: this entity is a member of a prefab instance; copy the instance's root (a single member is not copied by itself yet)";
+
+            auto& Ecs = xlioncore::Ecs(World());
+            struct entry { xecs::scene::permanent_id m_Real, m_Shadow, m_Fresh; };
+            std::vector<entry> Entries;
+
+            // Every member saved under a shadow id, exactly as SnapshotSubtreeForRestore does (its comments say why the maps are put back)
+            std::function<void(xecs::component::entity)> Walk = [&](xecs::component::entity Entity) noexcept
+            {
+                auto RtIt = pScene->m_RuntimeToLocal.find(Entity.m_Value);
+                if (RtIt == pScene->m_RuntimeToLocal.end()) return;
+                const auto RealId   = RtIt->second;
+                const auto ShadowId = xscene::NextFreeEntityId(*pScene);
+                Ecs.SaveSceneEntity(SceneGuid, ShadowId, Entity);
+                pScene->m_LocalToRuntime.erase(ShadowId);
+                pScene->m_RuntimeToLocal[Entity.m_Value] = RealId;
+                Entries.push_back({ RealId, ShadowId, xecs::scene::invalid_permanent_id_v });
+                if (auto* pChildren = Ecs.ChildrenOf(Entity)) { auto ChildList = pChildren->m_List; for (auto Child : ChildList) Walk(Child); }
+            };
+            Walk(pScene->m_LocalToRuntime.at(Id));
+            if (Entries.empty()) return "DuplicateEntity: nothing to copy";
+
+            // The new ids: the root's is given, the others are the next free ones above it
+            std::unordered_map<std::uint64_t, xecs::scene::permanent_id> FreshOf;
+            {
+                auto Taken = [&](xecs::scene::permanent_id C) noexcept
+                {
+                    if (C == xecs::scene::invalid_permanent_id_v || pScene->m_LocalToRuntime.contains(C)) return true;
+                    for (auto& E : Entries) if (E.m_Shadow == C || E.m_Fresh == C) return true;
+                    return false;
+                };
+                auto Next = NewId;
+                for (std::size_t i = 0; i < Entries.size(); ++i)
+                {
+                    if (i == 0) Entries[i].m_Fresh = NewId;
+                    else { do { Next = static_cast<xecs::scene::permanent_id>(Next + 1); } while (Taken(Next)); Entries[i].m_Fresh = Next; }
+                    FreshOf[static_cast<std::uint64_t>(Entries[i].m_Real)] = Entries[i].m_Fresh;
+                }
+                if (Taken(NewId) && Entries[0].m_Fresh == NewId) { bool bShadow = false; for (auto& E : Entries) bShadow |= E.m_Shadow == NewId; if (bShadow) return "DuplicateEntity: -NewId is in use; give another id"; }
+            }
+
+            // Loaded as new entities and registered under the new ids
+            std::vector<xecs::component::entity> Loaded;
+            for (auto& E : Entries)
+            {
+                if (auto Err = Ecs.LoadSceneEntity(*pScene, E.m_Shadow); Err) continue;
+                auto ShadowIt = pScene->m_LocalToRuntime.find(E.m_Shadow);
+                if (ShadowIt == pScene->m_LocalToRuntime.end()) continue;
+                const auto NewEntity = ShadowIt->second;
+                pScene->m_LocalToRuntime.erase(ShadowIt);
+                pScene->m_LocalToRuntime[E.m_Fresh]         = NewEntity;
+                pScene->m_RuntimeToLocal[NewEntity.m_Value] = E.m_Fresh;
+                World().m_SceneMgr.MarkEntityNew(SceneGuid, E.m_Fresh);
+                if (auto M = pScene->m_InstanceMembers.find(E.m_Real); M != pScene->m_InstanceMembers.end())
+                {
+                    auto Member = M->second;
+                    if (auto R = FreshOf.find(static_cast<std::uint64_t>(Member.m_Root)); R != FreshOf.end()) Member.m_Root = R->second;
+                    pScene->m_InstanceMembers[E.m_Fresh] = Member;
+                }
+                Loaded.push_back(NewEntity);
+            }
+            if (Loaded.empty()) return "DuplicateEntity: the copy could not be read back";
+
+            // A reference to a member of the copied subtree points at the copy's member; any other stays
+            for (auto Entity : Loaded)
+            {
+                Ecs.RemapLoadedEntityReferences(Entity, [&](std::int64_t Encoded) noexcept -> xecs::component::entity
+                {
+                    if (Encoded == 0) return {};
+                    if (Encoded > 0)
+                    {
+                        auto Target = static_cast<xecs::scene::permanent_id>(Encoded);
+                        if (auto F = FreshOf.find(static_cast<std::uint64_t>(Target)); F != FreshOf.end()) Target = F->second;
+                        auto It = pScene->m_LocalToRuntime.find(Target);
+                        return It != pScene->m_LocalToRuntime.end() ? It->second : xecs::component::entity{};
+                    }
+                    const auto ExtIndex = static_cast<std::size_t>(-Encoded - 1);
+                    return ExtIndex < pScene->m_ExternalToRuntime.size() ? pScene->m_ExternalToRuntime[ExtIndex] : xecs::component::entity{};
+                });
+            }
+            Ecs.LinkSceneChildren(*pScene);
+
+            // Prefab instances inside the copy: their overrides and recipes, as a restore does
+            std::vector<xecs::scene::permanent_id> Instances;
+            for (auto& E : Entries)
+            {
+                auto It = pScene->m_LocalToRuntime.find(E.m_Fresh);
+                if (It == pScene->m_LocalToRuntime.end()) continue;
+                if (auto M = pScene->m_InstanceMembers.find(E.m_Fresh); M != pScene->m_InstanceMembers.end())
+                { if (std::ranges::find(Instances, M->second.m_Root) == Instances.end()) Instances.push_back(M->second.m_Root); continue; }
+                if (xlioncore::ComponentOf<xecs::editor::prefab_instance>(Ecs, It->second)) Ecs.ApplyPrefabInstancePropertyOverrides(It->second);
+            }
+            for (auto Root : Instances) Ecs.ApplyPrefabRecipeToMembers(*pScene, Root);
+
+            // In the same folder, right after the one it was copied from
+            if (const auto FolderId = xscene::FindFolderContaining(*pScene, Id); FolderId != xecs::scene::invalid_folder_id_v)
+                if (auto FolderIt = std::ranges::find(pScene->m_Folders, FolderId, &xecs::scene::folder::m_Id); FolderIt != pScene->m_Folders.end())
+                {
+                    auto& L = FolderIt->m_Entities;
+                    if (std::ranges::find(L, NewId) == L.end()) { auto At = std::ranges::find(L, Id); L.insert(At == L.end() ? L.end() : At + 1, NewId); }
+                }
+            World().m_SceneMgr.MarkEntityDirty(SceneGuid, NewId);
+            return {};
+        }
+
+        void BackupCurrenState(xundo::undo_file& File) noexcept override
+        {
+            auto SceneArg = m_Parser.getOptionArgAs<std::string>(m_hScene, 0);
+            auto NewArg   = m_Parser.getOptionArgAs<std::string>(m_hNewId, 0);
+            const std::uint64_t Scene = std::holds_alternative<xerr>(SceneArg) ? 0 : std::strtoull(std::get<std::string>(SceneArg).c_str(), nullptr, 16);
+            const xecs::scene::permanent_id NewId = std::holds_alternative<xerr>(NewArg) ? 0 : ParseEntityId(std::get<std::string>(NewArg));
+            File.Write(Scene);
+            File.Write(NewId);
+        }
+
+        void Undo(xundo::undo_file& File) noexcept override
+        {
+            std::uint64_t Scene = 0;               File.Read(Scene);
+            xecs::scene::permanent_id NewId = 0;   File.Read(NewId);
+            const auto SceneGuid = xecs::scene::guid{ .m_Instance = { Scene } };
+            auto* pScene = World().m_SceneMgr.Find(SceneGuid);
+            if (!pScene || !pScene->m_LocalToRuntime.contains(NewId)) return;
+
+            // The copy's members, for the marks each got
+            std::vector<xecs::scene::permanent_id> Members;
+            std::function<void(xecs::component::entity)> Walk = [&](xecs::component::entity Entity) noexcept
+            {
+                if (auto It = pScene->m_RuntimeToLocal.find(Entity.m_Value); It != pScene->m_RuntimeToLocal.end()) Members.push_back(It->second);
+                if (auto* pChildren = xlioncore::Ecs(World()).ChildrenOf(Entity)) { auto ChildList = pChildren->m_List; for (auto Child : ChildList) Walk(Child); }
+            };
+            Walk(pScene->m_LocalToRuntime.at(NewId));
+            DeleteSubtreeByPermanentId(SceneContext(), SceneGuid, NewId);
+            // The delete just above marked each member deleted; that mark and Redo's "new" mark both go, so a Redo starts from nothing
+            // (left in, a copy made again by Redo would count as "made and deleted before any save" and never reach the disk)
+            if (auto* p = World().m_SceneMgr.Find(SceneGuid)) for (auto M : Members) { auto& C = p->m_PendingChanges[M]; C.m_New -= 1; C.m_Deleted -= 1; }
+        }
+
+        xcmdline::parser::handle m_hScene, m_hId, m_hNewId;
+    };
 }
 
 #endif // XSCENE_COMMANDS_ENTITY_LIFECYCLE_H
