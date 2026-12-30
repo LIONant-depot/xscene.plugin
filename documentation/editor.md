@@ -28,7 +28,7 @@ them a `scene_context*` as their database.
 | `xscene_commands_selection.h` | `Select`, `ToggleMultiSelect`, `ClearSelection` |
 | `xscene_commands_property_edit.h` | `SetProperty`, `RevertOverride` |
 | `xscene_commands_component_edit.h` | `AddComponent`, `RemoveComponent` |
-| `xscene_commands_entity_lifecycle.h` | `CreateEntity`, `DeleteEntity` |
+| `xscene_commands_entity_lifecycle.h` | `CreateEntity`, `DeleteEntity`, `DuplicateEntity` (a copy of an entity and everything under it, beside it, under a new id; in the Level editor it is `Level/Entity/Duplicate` on Ctrl+D) |
 | `xscene_commands_entity_reference.h` | `SetEntityReference` |
 | `xscene_commands_scene_organization.h` | `CreateFolder`, `DeleteFolder`, `MoveToFolder`, `InstantiatePrefab` |
 | `xscene_commands_apply_overrides.h` | `ApplyOverrides`, `RevertHierarchyOverrides`, `RevertAllOverrides` |
