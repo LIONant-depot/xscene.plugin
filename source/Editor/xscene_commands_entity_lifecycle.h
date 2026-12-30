@@ -696,8 +696,14 @@ namespace xscene::commands
 
             // Exact inverse of this command's own Redo() MarkEntityNew call - see this file's own top
             // comment quoting m_PendingChanges' documented undo contract.
+            // The delete just above also marked the entity deleted. That mark goes too: left in, a Redo of this create gave "new and
+            // deleted", which a save reads as "made and deleted before any save", so the entity was listed in the scene without a file
+            // and the scene could not be saved after the next open (found 2026-12-31 with CreateEntity, Undo, Redo, Save).
                 if (auto* pScene = World().m_SceneMgr.Find(SceneGuid))
+                {
                     pScene->m_PendingChanges[PermId].m_New -= 1;
+                    if (pScene->m_PendingChanges[PermId].m_Deleted > 0) pScene->m_PendingChanges[PermId].m_Deleted -= 1;
+                }
 
             // Gap #2 fix (the command/undo known-gaps list): DeleteSubtreeByPermanentId above already
             // scrubbed this child out of the parent's children.m_List (DeleteEntitySubtree's own
