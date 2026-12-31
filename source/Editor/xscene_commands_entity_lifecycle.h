@@ -974,6 +974,264 @@ namespace xscene::commands
 
         xcmdline::parser::handle m_hScene, m_hId, m_hNewId;
     };
+
+    //================================================================================================
+    // CopyEntity / PasteEntity - the clipboard of entities, as commands (Ctrl+C, Ctrl+X and Ctrl+V run them).
+    // CopyEntity saves the entity and its whole child subtree aside AT ONCE, each member under a throwaway
+    // shadow id (the machinery of DeleteEntity's Undo and of DuplicateEntity, see this file's top comment),
+    // and answers the number of that clip. The clip is a snapshot: what is pasted is the entity as it was
+    // when it was copied, whether it was changed or deleted since (so Cut is CopyEntity + DeleteEntity).
+    // PasteEntity builds new entities from a clip, in the clip's own scene or in another one:
+    //  - same scene: beside the original if it still lives, else under its old parent if that lives, else
+    //    in its old folder; a reference to an entity outside the copied subtree stays where it pointed.
+    //  - another scene: in the scene's first folder, with no parent; a reference to an entity outside the
+    //    copied subtree is EMPTY (the same number names an unrelated entity there, or none).
+    // Clips live for the run of the editor (the undo history is of the run too: a Redo of a paste reads
+    // its clip again). The shadow files are never listed in a scene, so a Save neither keeps nor needs them.
+    //================================================================================================
+    struct entity_clip
+    {
+        struct entry { xecs::scene::permanent_id m_Real = 0, m_Shadow = 0; bool m_bMember = false; xecs::scene::instance_member m_Member; };
+        xecs::scene::guid           m_Scene{};
+        xecs::scene::permanent_id   m_Root   = xecs::scene::invalid_permanent_id_v;
+        xecs::scene::permanent_id   m_Parent = xecs::scene::invalid_permanent_id_v;
+        xecs::scene::folder_id      m_Folder = xecs::scene::invalid_folder_id_v;
+        std::vector<entry>          m_Entries;
+    };
+    inline std::vector<entity_clip>& EntityClips() noexcept { static std::vector<entity_clip> s_Clips; return s_Clips; }
+
+    struct copy_entity_query_cmd : scene_query_command
+    {
+        copy_entity_query_cmd(xundo::system& System, void* pDataBase) noexcept : scene_query_command(System, "CopyEntity", pDataBase) { RegisterArguments(); }
+        const char* getCommandHelp() const noexcept override
+        {
+            return "Keeps a snapshot of an entity and its whole child subtree for PasteEntity, and answers its clip number. The snapshot is the entity as it is now: changing or deleting it afterwards does not change what is pasted. Changes nothing in the scene. Usage: CopyEntity -Scene hexguid -Id hexid";
+        }
+        void RegisterArguments() noexcept override
+        {
+            m_hScene = m_Parser.addOption("Scene", "Scene guid, 16 hex digits",                            true, 1);
+            m_hId    = m_Parser.addOption("Id",    "The entity to copy, permanent_id, 8 or 16 hex digits", true, 1);
+        }
+        std::string Query() noexcept override
+        {
+            auto SceneArg = m_Parser.getOptionArgAs<std::string>(m_hScene, 0);
+            auto IdArg    = m_Parser.getOptionArgAs<std::string>(m_hId, 0);
+            if (std::holds_alternative<xerr>(SceneArg) || std::holds_alternative<xerr>(IdArg)) return "CopyEntity: bad arguments";
+            const auto SceneGuid = ParseSceneGuid(std::get<std::string>(SceneArg));
+            const auto Id        = ParseEntityId(std::get<std::string>(IdArg));
+            auto& World = SceneContext().World();
+            auto* pScene = World.m_SceneMgr.Find(SceneGuid);
+            if (!pScene || !pScene->m_LocalToRuntime.contains(Id)) return "CopyEntity: the entity to copy was not found";
+            if (auto M = pScene->m_InstanceMembers.find(Id); M != pScene->m_InstanceMembers.end() && M->second.m_Root != Id)
+                return "CopyEntity: this entity is a member of a prefab instance; copy the instance's root (a single member is not copied by itself yet)";
+
+            auto& Ecs = xlioncore::Ecs(World);
+            entity_clip Clip;
+            Clip.m_Scene  = SceneGuid;
+            Clip.m_Root   = Id;
+            Clip.m_Folder = xscene::FindFolderContaining(*pScene, Id);
+            const auto RootEntity = pScene->m_LocalToRuntime.at(Id);
+            if (auto* pParent = Ecs.ParentOf(RootEntity); pParent && pParent->m_Value.isValid())
+                if (auto It = pScene->m_RuntimeToLocal.find(pParent->m_Value.m_Value); It != pScene->m_RuntimeToLocal.end()) Clip.m_Parent = It->second;
+
+            std::function<void(xecs::component::entity)> Walk = [&](xecs::component::entity Entity) noexcept
+            {
+                auto RtIt = pScene->m_RuntimeToLocal.find(Entity.m_Value);
+                if (RtIt == pScene->m_RuntimeToLocal.end()) return;
+                const auto RealId   = RtIt->second;
+                const auto ShadowId = xscene::NextFreeEntityId(*pScene);
+                Ecs.SaveSceneEntity(SceneGuid, ShadowId, Entity);
+                pScene->m_LocalToRuntime.erase(ShadowId);                  // (SaveEntity registered the shadow: see SnapshotSubtreeForRestore)
+                pScene->m_RuntimeToLocal[Entity.m_Value] = RealId;
+                entity_clip::entry E; E.m_Real = RealId; E.m_Shadow = ShadowId;
+                if (auto M = pScene->m_InstanceMembers.find(RealId); M != pScene->m_InstanceMembers.end()) { E.m_bMember = true; E.m_Member = M->second; }
+                Clip.m_Entries.push_back(std::move(E));
+                if (auto* pChildren = Ecs.ChildrenOf(Entity)) { auto ChildList = pChildren->m_List; for (auto Child : ChildList) Walk(Child); }
+            };
+            Walk(RootEntity);
+            if (Clip.m_Entries.empty()) return "CopyEntity: nothing to copy";
+            const auto Count = Clip.m_Entries.size();
+            EntityClips().push_back(std::move(Clip));
+            return std::format("CopyEntity: clip {} ({} entit{})", EntityClips().size(), Count, Count == 1 ? "y" : "ies");
+        }
+        xcmdline::parser::handle m_hScene, m_hId;
+    };
+
+    struct paste_entity_cmd : scene_command
+    {
+        paste_entity_cmd(xundo::system& System, void* pDataBase) noexcept : scene_command(System, "PasteEntity", pDataBase) { RegisterArguments(); }
+        const char* getCommandHelp() const noexcept override
+        {
+            return "Makes new entities from a clip of CopyEntity, in the clip's own scene or in another one (undoable - Undo deletes them). In its own scene the copy stands beside the original, or where the original was; in another scene it stands in the first folder, and what it pointed at outside itself is empty. Usage: PasteEntity -Scene hexguid -Clip number -NewId hexid";
+        }
+        void RegisterArguments() noexcept override
+        {
+            m_hScene = m_Parser.addOption("Scene", "The scene to paste into, guid, 16 hex digits",              true, 1);
+            m_hClip  = m_Parser.addOption("Clip",  "The clip's number, as CopyEntity answered it",              true, 1);
+            m_hNewId = m_Parser.addOption("NewId", "The new root's permanent_id: one that is not in use there", true, 1);
+        }
+
+        std::string Redo() noexcept override
+        {
+            auto SceneArg = m_Parser.getOptionArgAs<std::string>(m_hScene, 0);
+            auto ClipArg  = m_Parser.getOptionArgAs<std::string>(m_hClip, 0);
+            auto NewArg   = m_Parser.getOptionArgAs<std::string>(m_hNewId, 0);
+            if (std::holds_alternative<xerr>(SceneArg) || std::holds_alternative<xerr>(ClipArg) || std::holds_alternative<xerr>(NewArg)) return "PasteEntity: bad arguments";
+            const auto SceneGuid = ParseSceneGuid(std::get<std::string>(SceneArg));
+            const auto NewId     = ParseEntityId(std::get<std::string>(NewArg));
+            const auto ClipNo    = std::strtoull(std::get<std::string>(ClipArg).c_str(), nullptr, 10);
+            if (ClipNo == 0 || ClipNo > EntityClips().size()) return "PasteEntity: there is no such clip (CopyEntity answers a clip's number; clips last while the editor runs)";
+            const entity_clip Clip = EntityClips()[ClipNo - 1];             // (a copy: nothing below changes the clip)
+
+            auto* pScene = World().m_SceneMgr.Find(SceneGuid);
+            if (!pScene) return "PasteEntity: the scene to paste into is not open";
+            if (NewId == xecs::scene::invalid_permanent_id_v || pScene->m_LocalToRuntime.contains(NewId)) return "PasteEntity: -NewId is in use (or 0); give an id no entity of the scene has";
+            if (NewId > xecs::scene::max_permanent_id_v) return "PasteEntity: the id does not fit in 63 bits";
+            const bool bSame = SceneGuid == Clip.m_Scene;
+            auto& Ecs = xlioncore::Ecs(World());
+
+            // Another scene: the clip's files are copied into it under the same shadow ids (a shadow id is a random one; one that is in use there is refused in words)
+            if (!bSame)
+            {
+                for (auto& E : Clip.m_Entries) if (pScene->m_LocalToRuntime.contains(E.m_Shadow)) return "PasteEntity: an id of the clip is in use in this scene; copy the entity again and paste that";
+                for (auto& E : Clip.m_Entries)
+                {
+                    const std::filesystem::path From = xecs::scene::details::EntityPath(World().m_SceneMgr, Clip.m_Scene, E.m_Shadow);
+                    const std::filesystem::path To   = xecs::scene::details::EntityPath(World().m_SceneMgr, SceneGuid,    E.m_Shadow);
+                    std::error_code Ec;
+                    std::filesystem::create_directories(To.parent_path(), Ec);
+                    std::filesystem::copy_file(From, To, std::filesystem::copy_options::overwrite_existing, Ec);
+                    if (Ec) return "PasteEntity: the clip's files could not be read (" + Ec.message() + ")";
+                }
+            }
+
+            // The new ids: the root's is given, the others are the next free ones above it (the same on a Redo: the scene is then as it was)
+            std::unordered_map<std::uint64_t, xecs::scene::permanent_id> FreshOf;
+            std::vector<xecs::scene::permanent_id> Fresh(Clip.m_Entries.size(), xecs::scene::invalid_permanent_id_v);
+            {
+                auto Taken = [&](xecs::scene::permanent_id C) noexcept
+                {
+                    if (C == xecs::scene::invalid_permanent_id_v || pScene->m_LocalToRuntime.contains(C)) return true;
+                    for (auto& E : Clip.m_Entries) if (E.m_Shadow == C) return true;
+                    for (auto F : Fresh) if (F == C) return true;
+                    return false;
+                };
+                if (Taken(NewId)) return "PasteEntity: -NewId is in use; give another id";
+                auto Next = NewId;
+                for (std::size_t i = 0; i < Clip.m_Entries.size(); ++i)
+                {
+                    if (i == 0) Fresh[i] = NewId;
+                    else { do { Next = static_cast<xecs::scene::permanent_id>(Next + 1); } while (Taken(Next)); Fresh[i] = Next; }
+                    FreshOf[static_cast<std::uint64_t>(Clip.m_Entries[i].m_Real)] = Fresh[i];
+                }
+            }
+
+            // Loaded as new entities and registered under the new ids
+            std::vector<xecs::component::entity> Loaded;
+            for (std::size_t i = 0; i < Clip.m_Entries.size(); ++i)
+            {
+                auto& E = Clip.m_Entries[i];
+                if (auto Err = Ecs.LoadSceneEntity(*pScene, E.m_Shadow); Err) continue;
+                auto ShadowIt = pScene->m_LocalToRuntime.find(E.m_Shadow);
+                if (ShadowIt == pScene->m_LocalToRuntime.end()) continue;
+                const auto NewEntity = ShadowIt->second;
+                pScene->m_LocalToRuntime.erase(ShadowIt);
+                pScene->m_LocalToRuntime[Fresh[i]]          = NewEntity;
+                pScene->m_RuntimeToLocal[NewEntity.m_Value] = Fresh[i];
+                World().m_SceneMgr.MarkEntityNew(SceneGuid, Fresh[i]);
+                if (auto& C = pScene->m_PendingChanges[Fresh[i]]; C.m_Deleted > 0) C.m_Deleted -= 1;     // made again after an Undo: see CreateEntity's Redo
+                if (E.m_bMember)
+                {
+                    auto Member = E.m_Member;
+                    if (auto R = FreshOf.find(static_cast<std::uint64_t>(Member.m_Root)); R != FreshOf.end()) Member.m_Root = R->second;
+                    pScene->m_InstanceMembers[Fresh[i]] = Member;
+                }
+                Loaded.push_back(NewEntity);
+            }
+            if (Loaded.empty() || !pScene->m_LocalToRuntime.contains(NewId)) return "PasteEntity: the clip could not be read back";
+
+            // References: inside the subtree to the copy's member; outside it they stay in the clip's own scene and are empty in another
+            for (auto Entity : Loaded)
+            {
+                Ecs.RemapLoadedEntityReferences(Entity, [&](std::int64_t Encoded) noexcept -> xecs::component::entity
+                {
+                    if (Encoded == 0) return {};
+                    if (Encoded > 0)
+                    {
+                        auto Target = static_cast<xecs::scene::permanent_id>(Encoded);
+                        if (auto F = FreshOf.find(static_cast<std::uint64_t>(Target)); F != FreshOf.end()) Target = F->second;
+                        else if (!bSame) return {};
+                        auto It = pScene->m_LocalToRuntime.find(Target);
+                        return It != pScene->m_LocalToRuntime.end() ? It->second : xecs::component::entity{};
+                    }
+                    if (!bSame) return {};
+                    const auto ExtIndex = static_cast<std::size_t>(-Encoded - 1);
+                    return ExtIndex < pScene->m_ExternalToRuntime.size() ? pScene->m_ExternalToRuntime[ExtIndex] : xecs::component::entity{};
+                });
+            }
+            Ecs.LinkSceneChildren(*pScene);
+
+            // Prefab instances inside the copy: their overrides and recipes, as a restore does
+            std::vector<xecs::scene::permanent_id> Instances;
+            for (auto F : Fresh)
+            {
+                auto It = pScene->m_LocalToRuntime.find(F);
+                if (It == pScene->m_LocalToRuntime.end()) continue;
+                if (auto M = pScene->m_InstanceMembers.find(F); M != pScene->m_InstanceMembers.end())
+                { if (std::ranges::find(Instances, M->second.m_Root) == Instances.end()) Instances.push_back(M->second.m_Root); continue; }
+                if (xlioncore::ComponentOf<xecs::editor::prefab_instance>(Ecs, It->second)) Ecs.ApplyPrefabInstancePropertyOverrides(It->second);
+            }
+            for (auto Root : Instances) Ecs.ApplyPrefabRecipeToMembers(*pScene, Root);
+
+            // Where it stands. A root that has a living parent is that parent's child (LinkSceneChildren did it) and is in no folder.
+            const auto NewEntity = pScene->m_LocalToRuntime.at(NewId);
+            bool bHasParent = false;
+            if (auto* pParent = Ecs.ParentOf(NewEntity)) bHasParent = pParent->m_Value.isValid();
+            if (!bHasParent)
+            {
+                auto FolderOf = [&](xecs::scene::folder_id Id) noexcept { return std::ranges::find(pScene->m_Folders, Id, &xecs::scene::folder::m_Id); };
+                auto FolderIt = bSame && Clip.m_Folder != xecs::scene::invalid_folder_id_v ? FolderOf(Clip.m_Folder) : pScene->m_Folders.end();
+                if (FolderIt == pScene->m_Folders.end()) FolderIt = pScene->m_Folders.begin();
+                if (FolderIt != pScene->m_Folders.end())
+                {
+                    auto& L = FolderIt->m_Entities;
+                    if (std::ranges::find(L, NewId) == L.end()) { auto At = bSame ? std::ranges::find(L, Clip.m_Root) : L.end(); L.insert(At == L.end() ? L.end() : At + 1, NewId); }
+                }
+            }
+            World().m_SceneMgr.MarkEntityDirty(SceneGuid, NewId);
+            return {};
+        }
+
+        void BackupCurrenState(xundo::undo_file& File) noexcept override
+        {
+            auto SceneArg = m_Parser.getOptionArgAs<std::string>(m_hScene, 0);
+            auto NewArg   = m_Parser.getOptionArgAs<std::string>(m_hNewId, 0);
+            const std::uint64_t Scene = std::holds_alternative<xerr>(SceneArg) ? 0 : std::strtoull(std::get<std::string>(SceneArg).c_str(), nullptr, 16);
+            const xecs::scene::permanent_id NewId = std::holds_alternative<xerr>(NewArg) ? 0 : ParseEntityId(std::get<std::string>(NewArg));
+            File.Write(Scene);
+            File.Write(NewId);
+        }
+
+        void Undo(xundo::undo_file& File) noexcept override
+        {
+            std::uint64_t Scene = 0;               File.Read(Scene);
+            xecs::scene::permanent_id NewId = 0;   File.Read(NewId);
+            const auto SceneGuid = xecs::scene::guid{ .m_Instance = { Scene } };
+            auto* pScene = World().m_SceneMgr.Find(SceneGuid);
+            if (!pScene || !pScene->m_LocalToRuntime.contains(NewId)) return;
+            std::vector<xecs::scene::permanent_id> Members;
+            std::function<void(xecs::component::entity)> Walk = [&](xecs::component::entity Entity) noexcept
+            {
+                if (auto It = pScene->m_RuntimeToLocal.find(Entity.m_Value); It != pScene->m_RuntimeToLocal.end()) Members.push_back(It->second);
+                if (auto* pChildren = xlioncore::Ecs(World()).ChildrenOf(Entity)) { auto ChildList = pChildren->m_List; for (auto Child : ChildList) Walk(Child); }
+            };
+            Walk(pScene->m_LocalToRuntime.at(NewId));
+            DeleteSubtreeByPermanentId(SceneContext(), SceneGuid, NewId);
+            if (auto* p = World().m_SceneMgr.Find(SceneGuid)) for (auto M : Members) p->m_PendingChanges[M].m_New -= 1;      // as DuplicateEntity's Undo
+        }
+
+        xcmdline::parser::handle m_hScene, m_hClip, m_hNewId;
+    };
 }
 
 #endif // XSCENE_COMMANDS_ENTITY_LIFECYCLE_H

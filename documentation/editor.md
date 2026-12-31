@@ -28,7 +28,7 @@ them a `scene_context*` as their database.
 | `xscene_commands_selection.h` | `Select`, `ToggleMultiSelect`, `ClearSelection` |
 | `xscene_commands_property_edit.h` | `SetProperty`, `RevertOverride` |
 | `xscene_commands_component_edit.h` | `AddComponent`, `RemoveComponent` |
-| `xscene_commands_entity_lifecycle.h` | `CreateEntity`, `DeleteEntity`, `DuplicateEntity` (a copy of an entity and everything under it, beside it, under a new id; in the Level editor it is `Level/Entity/Duplicate` on Ctrl+D) |
+| `xscene_commands_entity_lifecycle.h` | `CreateEntity`, `DeleteEntity`, `DuplicateEntity` (a copy of an entity and everything under it, beside it, under a new id; in the Level editor it is `Level/Entity/Duplicate` on Ctrl+D), `CopyEntity` and `PasteEntity` (the clipboard: `CopyEntity` keeps a snapshot of an entity and everything under it and answers a clip number; `PasteEntity -Clip` makes it again, as it was when copied, even after the original was changed or deleted, in its own scene or in another one, where what it pointed at outside itself is left empty; in the Level editor they are Copy on Ctrl+C, Cut on Ctrl+X and Paste on Ctrl+V, and a clip lasts while the editor runs) |
 | `xscene_commands_entity_reference.h` | `SetEntityReference` |
 | `xscene_commands_scene_organization.h` | `CreateFolder`, `DeleteFolder`, `MoveToFolder`, `InstantiatePrefab` |
 | `xscene_commands_apply_overrides.h` | `ApplyOverrides`, `RevertHierarchyOverrides`, `RevertAllOverrides` |
