@@ -371,8 +371,10 @@ namespace xscene::commands
     // Counterpart to SnapshotSubtreeForRestore - reads back everything it wrote and restores the whole
     // subtree, including hierarchy, cross-entity references, and prefab-instance overrides, back to
     // its exact original position. Factored out of delete_entity_cmd's own Undo (moved verbatim).
-    inline void RestoreSubtreeFromSnapshot(scene_context& Ed, xundo::undo_file& File, xecs::scene::guid SceneGuid, xecs::scene::permanent_id RootId) noexcept
+    // pLost (optional): how many of the saved entities could not be read back, in plain words; untouched when all came back.
+    inline void RestoreSubtreeFromSnapshot(scene_context& Ed, xundo::undo_file& File, xecs::scene::guid SceneGuid, xecs::scene::permanent_id RootId, std::string* pLost = nullptr) noexcept
     {
+        int nLost = 0;
         std::uint32_t FolderVal = 0;     File.Read(FolderVal);
         std::uint32_t FolderIndex = 0;   File.Read(FolderIndex);
         xecs::scene::permanent_id RootParentId = 0;  File.Read(RootParentId);
@@ -417,7 +419,10 @@ namespace xscene::commands
         for (auto& E : Entries)
         {
             if (auto Err = xlioncore::Ecs(Ed.World()).LoadSceneEntity(*pScene, E.m_ShadowId); Err)
+            {
+                if (pLost) *pLost = std::format("{} of the {} entities could not be read back from their saved copies and are NOT back; the others are", ++nLost, Entries.size());
                 continue; // a single corrupted/missing snapshot must not take the whole subtree down
+            }
 
             auto ShadowIt = pScene->m_LocalToRuntime.find(E.m_ShadowId);
             if (ShadowIt == pScene->m_LocalToRuntime.end()) continue;
@@ -791,7 +796,13 @@ namespace xscene::commands
         {
             std::uint64_t Scene = 0; File.Read(Scene);
             xecs::scene::permanent_id Id = 0;    File.Read(Id);
-            RestoreSubtreeFromSnapshot(SceneContext(), File, xecs::scene::guid{ .m_Instance = { Scene } }, static_cast<xecs::scene::permanent_id>(Id));
+            // A Scene that is not open any more: nothing can be put back, and the step says so (it stays the last one)
+            if (!SceneContext().World().m_SceneMgr.Find(xecs::scene::guid{ .m_Instance = { Scene } }))
+            {
+                m_UndoProblem = std::format("the Scene {:016X} is not open any more, so the deleted entity {:X} cannot be put back; nothing was changed", Scene, static_cast<std::uint64_t>(Id));
+                return;
+            }
+            RestoreSubtreeFromSnapshot(SceneContext(), File, xecs::scene::guid{ .m_Instance = { Scene } }, static_cast<xecs::scene::permanent_id>(Id), &m_Receipt);
         }
 
         xcmdline::parser::handle m_hScene, m_hId;

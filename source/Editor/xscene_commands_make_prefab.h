@@ -229,18 +229,20 @@ namespace xscene::commands
     // here, so a silent miss (bad guid/library) left the Prefab visible in Resources forever after
     // Ctrl+Z. Persist the trashed info.txt immediately so the hide sticks across any reload, and
     // surface failures through xeditor::NotifyError.
-    inline void TrashCreatedPrefabAsset(xresource_editor::library::guid LibraryGuid, xresource::full_guid AssetGuid) noexcept
+    // Answers what is left over in plain words (empty = nothing), so the command's Undo can hand it on as its note.
+    inline std::string TrashCreatedPrefabAsset(xresource_editor::library::guid LibraryGuid, xresource::full_guid AssetGuid) noexcept
     {
         if (AssetGuid.empty())
         {
             xeditor::NotifyToast("MakePrefab Undo: refusing to trash an empty asset guid");
-            return;
+            return "the entities are back, but the Prefab's asset has no id to move to the trash; it may still show in Resources";
         }
         if (auto Err = xresource_editor::g_LibMgr.MoveToTrash(LibraryGuid, AssetGuid); !Err.empty())
         {
             xeditor::NotifyToast(std::format("MakePrefab Undo: MoveToTrash failed: {}", Err));
-            return;
+            return std::format("the entities are back, but the Prefab's asset could not be moved to the trash ({}); it still shows in Resources", Err);
         }
+        std::string Left;
 
         xproperty::settings::context Context;
         const bool bFound = xresource_editor::g_LibMgr.getNodeInfo(LibraryGuid, AssetGuid, [&](xresource_editor::library_db::info_node& Node)
@@ -249,12 +251,14 @@ namespace xscene::commands
             if (auto SerErr = Node.m_Info.Serialize(false, Node.m_Path.c_str(), Context); SerErr)
             {
                 xeditor::NotifyToast(std::format("MakePrefab Undo: failed to persist trashed info.txt: {}", SerErr.getMessage()));
+                Left = std::format("the entities are back and the Prefab's asset is in the trash, but that could not be written to disk ({}); it may show again after a restart", SerErr.getMessage());
                 return;
             }
             Node.m_InfoChangeCount = 0;
         });
         if (!bFound)
             xeditor::NotifyToast("MakePrefab Undo: MoveToTrash succeeded but getNodeInfo missed the asset");
+        return Left;
     }
 
     //================================================================================================
@@ -352,7 +356,7 @@ namespace xscene::commands
             // TrashCreatedPrefabAsset's own comment (silent MoveToTrash misses left "Entity" Prefabs
             // visible in Resources after Ctrl+Z).
             const auto LibraryGuid = xresource_editor::commands::ParseLibraryGuid(std::format("{:016X}", Library));
-            TrashCreatedPrefabAsset(LibraryGuid, xresource_editor::commands::ParseAssetGuid(Asset));
+            m_Receipt = TrashCreatedPrefabAsset(LibraryGuid, xresource_editor::commands::ParseAssetGuid(Asset));
         }
 
         xcmdline::parser::handle m_hScene, m_hId, m_hLibrary, m_hAsset, m_hParent;
@@ -556,7 +560,7 @@ namespace xscene::commands
             const auto LibraryGuid = xresource_editor::commands::ParseLibraryGuid(std::format("{:016X}", Library));
 
             // Trash the created asset first (same asymmetric-Undo shape as CreateAsset/MakePrefab).
-            TrashCreatedPrefabAsset(LibraryGuid, xresource_editor::commands::ParseAssetGuid(Asset));
+            m_Receipt = TrashCreatedPrefabAsset(LibraryGuid, xresource_editor::commands::ParseAssetGuid(Asset));
 
             if (!bHadPI) return;
             auto* pScene = World().m_SceneMgr.Find(SceneGuid);
